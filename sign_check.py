@@ -22,7 +22,7 @@ OLLAMA_URL = "http://localhost:11434/api/chat"
 VISION_MODEL = "glm-ocr"
 TEXT_MODEL = "phi4:latest"
 REPORT_FILE = "metadata_report.json"
-USE_GEMINI = False
+USE_GEMINI_EVAL = True # Set to True to enable the Phase 3 cloud auditor
 
 # 1. Define our schema for validation (Optimized for Document Chains)
 class SignatureDetail(BaseModel):
@@ -64,6 +64,39 @@ def call_ollama(model, content, images=None, response_format=None):
         print(f"    ! Error calling Ollama ({model}): {e}")
         return ""
 
+def evaluate_with_gemini(image_path, local_metadata):
+    """Phase 3: Uses Gemini to cross-check and correct local metadata."""
+    if not os.environ.get("GEMINI_API_KEY"):
+        print("    [!] GEMINI_API_KEY missing. Skipping Phase 3 Evaluation.")
+        return local_metadata
+    
+    try:
+        client = genai.Client()
+        img = PIL.Image.open(image_path)
+        
+        eval_prompt = (
+            "You are a high-accuracy document audit expert. Compare the provided JSON metadata with the actual document image.\n"
+            "Identify any inaccuracies in the document_category, document_title, signatures, or dates.\n"
+            "Return the FINAL VERIFIED JSON object following the EXACT schema provided.\n\n"
+            f"Schema: {DocumentMetadata.model_json_schema()}\n"
+            f"Current Local Metadata: {json.dumps(local_metadata)}\n"
+        )
+        
+        response = client.models.generate_content(
+            model='gemini-2.5-flash',
+            contents=[img, eval_prompt],
+            config=types.GenerateContentConfig(response_mime_type="application/json"),
+        )
+        
+        verified_data = json.loads(response.text)
+        # Ensure the script-provided file info stays intact
+        verified_data["file_name"] = local_metadata["file_name"]
+        verified_data["page_number"] = local_metadata["page_number"]
+        return DocumentMetadata(**verified_data).model_dump()
+    except Exception as e:
+        print(f"    ! Gemini Evaluation error: {e}")
+        return local_metadata
+
 def extract_json_from_text(text):
     match = re.search(r'\{.*\}', text, re.DOTALL)
     return match.group(0) if match else text
@@ -85,7 +118,6 @@ def repair_and_validate_metadata(raw_text, file_name, page_num):
     try:
         clean_json = extract_json_from_text(json_output)
         data = json.loads(clean_json)
-        # Ensure the script-provided file info is injected
         data["file_name"] = file_name
         data["page_number"] = page_num
         return DocumentMetadata(**data).model_dump()
@@ -103,7 +135,7 @@ def repair_and_validate_metadata(raw_text, file_name, page_num):
         }
 
 def main():
-    print("Initializing Metadata Extraction Pipeline (Chain-Ready Architecture)...")
+    print("Initializing Metadata Extraction Pipeline (Local Lead + Cloud Auditor)...")
     
     if os.path.exists(TEMP_DIR):
         shutil.rmtree(TEMP_DIR)
@@ -141,35 +173,58 @@ def main():
                 print(f"  Analyzing Page {page_num}...")
                 raw_text = call_ollama(VISION_MODEL, vision_prompt, [encode_image(image_path)])
                 if raw_text:
-                    raw_results.append({"pdf": pdf_file, "page": page_num, "text": raw_text})
+                    raw_results.append({
+                        "pdf": pdf_file, 
+                        "page": page_num, 
+                        "text": raw_text,
+                        "image_path": image_path
+                    })
                     print("    [OK] Vision step complete.")
         except Exception as e:
             print(f"  ! Error: {e}")
 
-    # PHASE 2: Structuring & Validation (Pydantic)
+    # PHASE 2: Structuring & Validation (Local LLM)
     print(f"\n--- PHASE 2: JSON Structuring with {TEXT_MODEL} + Pydantic ---")
-    final_report = {}
+    intermediate_report = []
     
     for entry in raw_results:
-        pdf_name = entry["pdf"]
-        page_num = entry["page"]
-        
-        if pdf_name not in final_report:
-            final_report[pdf_name] = []
+        print(f"Structuring '{entry['pdf']}' Page {entry['page']}...")
+        metadata = repair_and_validate_metadata(entry["text"], entry["pdf"], entry["page"])
+        entry["metadata"] = metadata
+        print(f"    [OK] Structured as: {metadata.get('document_title')[:30]}...")
+
+    # PHASE 3: High-Accuracy Evaluation (Gemini)
+    final_report = {}
+    if USE_GEMINI_EVAL:
+        print(f"\n--- PHASE 3: High-Accuracy Evaluation with Gemini ---")
+        for entry in raw_results:
+            print(f"Evaluating '{entry['pdf']}' Page {entry['page']}...")
+            verified_metadata = evaluate_with_gemini(entry["image_path"], entry["metadata"])
             
-        print(f"Validating '{pdf_name}' Page {page_num}...")
-        metadata = repair_and_validate_metadata(entry["text"], pdf_name, page_num)
-        
-        final_report[pdf_name].append({
-            "page_number": page_num,
-            "metadata": metadata
-        })
-        print(f"    [OK] Category: {metadata.get('document_category')} | Title: {metadata.get('document_title')[:30]}...")
+            pdf_name = entry["pdf"]
+            if pdf_name not in final_report:
+                final_report[pdf_name] = []
+            
+            final_report[pdf_name].append({
+                "page_number": entry["page"],
+                "metadata": verified_metadata
+            })
+            print(f"    [OK] Verified & Audited.")
+    else:
+        # Fallback to local-only if eval is disabled
+        for entry in raw_results:
+            pdf_name = entry["pdf"]
+            if pdf_name not in final_report:
+                final_report[pdf_name] = []
+            final_report[pdf_name].append({
+                "page_number": entry["page"],
+                "metadata": entry["metadata"]
+            })
 
     with open(REPORT_FILE, "w", encoding="utf-8") as f:
         json.dump(final_report, f, indent=4)
         
-    print(f"\nSuccess! Chain-ready metadata written to {REPORT_FILE}")
+    print(f"\nSuccess! Final audited metadata written to {REPORT_FILE}")
 
 if __name__ == "__main__":
     main()
