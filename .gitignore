@@ -1,0 +1,23 @@
+# .gitignore
+
+# Environment variables
+.env
+
+# Temporary and generated files
+_temp_pages/
+metadata_report.json
+signature_report.json
+
+# PDF documents
+*.pdf
+
+# Python
+venv/
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+
+# OS specific
+.DS_Store
+Thumbs.db
